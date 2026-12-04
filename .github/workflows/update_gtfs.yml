@@ -25,14 +25,44 @@ jobs:
       - name: Install dependencies
         run: |
           pip install pandas requests polyline
+          command -v rclone >/dev/null || (sudo apt-get update && sudo apt-get install -y rclone)
 
-      - name: Fetch previous hash from data branch
+      - name: Fetch previous hash from Cloudflare R2
+        env:
+          RCLONE_CONFIG_R2_TYPE: s3
+          RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+          RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
         run: |
-          curl -s -f "https://raw.githubusercontent.com/${{ github.repository }}/data/gtfs_sha256.txt" -o gtfs_sha256.txt || true
+          rclone copyto r2:viatgem-gtfs/emt/gtfs_sha256.txt ./gtfs_sha256.txt || true
 
       - name: Run GTFS Extraction & Optimization
         run: |
           python process_emt.py
+
+      - name: Upload consolidated EMT files to Cloudflare R2
+        env:
+          RCLONE_CONFIG_R2_TYPE: s3
+          RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+          RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+        run: |
+          if [ -d "data" ] && [ -f "data/stops.json" ]; then
+            echo "Subiendo archivos consolidados de EMT a R2..."
+            rclone copyto ./data/stops.json r2:viatgem-gtfs/emt/stops.json
+            if [ -f "data/shapes.json" ]; then
+              rclone copyto ./data/shapes.json r2:viatgem-gtfs/emt/shapes.json
+            fi
+            rclone copyto ./data/departures_all.json.gz r2:viatgem-gtfs/emt/departures_all.json.gz
+            # Subir el hash al final garantiza que solo se guarda si los JSON subieron bien
+            rclone copyto ./gtfs_sha256.txt r2:viatgem-gtfs/emt/gtfs_sha256.txt
+          else
+            echo "El feed de la EMT no ha cambiado. Subida a R2 omitida."
+          fi
 
       - name: Deploy clean data branch
         run: |
