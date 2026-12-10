@@ -57,6 +57,9 @@ jobs:
             if [ -f "data/shapes.json" ]; then
               rclone copyto ./data/shapes.json r2:viatgem-gtfs/emt/shapes.json
             fi
+            if [ -f "data/routes_emt.json" ]; then
+              rclone copyto ./data/routes_emt.json r2:viatgem-gtfs/emt/routes_emt.json
+            fi
             rclone copyto ./data/departures_all.json.gz r2:viatgem-gtfs/emt/departures_all.json.gz
             # Subir el hash al final garantiza que solo se guarda si los JSON subieron bien
             rclone copyto ./gtfs_sha256.txt r2:viatgem-gtfs/emt/gtfs_sha256.txt
