@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import unicodedata
@@ -37,6 +38,142 @@ def clean_text(val: str) -> str:
     return ""
   normalized = unicodedata.normalize("NFKC", str(val))
   return " ".join(normalized.split())
+
+
+def line_sort_key(line: str):
+  """Orden natural de líneas: 4, 10, 99, C1, N1..."""
+  m = re.match(r"^([A-Za-z]*)(\d+)([A-Za-z]*)$", line.strip())
+  if m:
+    prefix, num, suffix = m.groups()
+    return (0 if not prefix else 1, prefix, int(num), suffix)
+  return (2, line, 0, "")
+
+
+def parse_direction_id(val) -> int | None:
+  if pd.isna(val):
+    return None
+  raw = str(val).strip()
+  if not raw:
+    return None
+  try:
+    return int(float(raw))
+  except ValueError:
+    return None
+
+
+def build_routes_emt(
+    trips: pd.DataFrame,
+    stop_times_full: pd.DataFrame,
+    stop_name_map: dict[str, str],
+) -> dict:
+  """
+  Extrae el recorrido ordenado de paradas (incluyendo la última parada/cabecera)
+  para cada línea y sentido/variante, filtrando viajes cortos de cocheras.
+  """
+  print("Extrayendo recorridos por línea en routes_emt.json...")
+
+  ordered_st = stop_times_full.dropna(subset=["trip_id", "stop_id"]).copy()
+  ordered_st["stop_id"] = ordered_st["stop_id"].astype(str).str.strip()
+  ordered_st = ordered_st[ordered_st["stop_id"] != ""]
+
+  if "stop_sequence" in ordered_st.columns:
+    ordered_st = ordered_st.sort_values(
+        by=["trip_id", "stop_sequence"], kind="mergesort"
+    )
+
+  # Secuencia ordenada completa de stop_ids por trip_id
+  trip_sequences = (
+      ordered_st.groupby("trip_id", sort=False)["stop_id"]
+      .apply(tuple)
+      .to_dict()
+  )
+
+  has_dir = "direction_id" in trips.columns
+  valid_trips = trips.dropna(subset=["line", "trip_id"]).copy()
+  valid_trips["seq"] = valid_trips["trip_id"].map(trip_sequences)
+  valid_trips = valid_trips[valid_trips["seq"].map(lambda s: bool(s) and len(s) >= 2)]
+
+  # Agrupa patrones idénticos por (línea, headsign) para contar frecuencia y quedarse con el recorrido principal
+  routes_out = {}
+  for line_raw, line_group in valid_trips.groupby("line"):
+    line_str = str(line_raw).strip()
+    if not line_str or line_str.lower() == "nan":
+      continue
+
+    candidates_by_headsign = {}
+    for _, row in line_group.iterrows():
+      seq = row["seq"]
+      headsign = clean_text(row.get("trip_headsign", ""))
+      if not headsign:
+        end_name = stop_name_map.get(seq[-1], seq[-1])
+        headsign = end_name
+
+      dir_val = parse_direction_id(row["direction_id"]) if has_dir else None
+      shape_id = "" if pd.isna(row.get("shape_id")) else str(row["shape_id"]).strip()
+
+      bucket = candidates_by_headsign.setdefault(headsign, {})
+      if seq not in bucket:
+        bucket[seq] = {
+            "count": 0,
+            "shapes": {},
+            "dirs": {},
+        }
+      entry = bucket[seq]
+      entry["count"] += 1
+      if shape_id:
+        entry["shapes"][shape_id] = entry["shapes"].get(shape_id, 0) + 1
+      if dir_val is not None:
+        entry["dirs"][dir_val] = entry["dirs"].get(dir_val, 0) + 1
+
+    line_variants = []
+    for headsign, seq_map in candidates_by_headsign.items():
+      max_len = max(len(seq) for seq in seq_map.keys())
+      # Descarta viajes cortos (salidas/entradas a cocheras < 85% del recorrido completo)
+      full_seqs = [
+          (seq, info)
+          for seq, info in seq_map.items()
+          if len(seq) >= max_len * 0.85
+      ]
+      best_seq, best_info = max(
+          full_seqs,
+          key=lambda item: (item[1]["count"], len(item[0])),
+      )
+
+      best_shape = (
+          max(best_info["shapes"].items(), key=lambda x: x[1])[0]
+          if best_info["shapes"]
+          else None
+      )
+      best_dir = (
+          max(best_info["dirs"].items(), key=lambda x: x[1])[0]
+          if best_info["dirs"]
+          else None
+      )
+
+      variant = {
+          "headsign": headsign,
+          "stops": list(best_seq),
+          "_trips": best_info["count"],
+      }
+      if best_shape:
+        variant["shape_id"] = best_shape
+      if best_dir is not None:
+        variant["dir"] = best_dir
+
+      line_variants.append(variant)
+
+    # Ordena primero por direction_id (0=Ida, 1=Vuelta) y luego por frecuencia descendente
+    line_variants.sort(
+        key=lambda v: (
+            v.get("dir", 99),
+            -v.pop("_trips", 0),
+            v["headsign"],
+        )
+    )
+    if line_variants:
+      routes_out[line_str] = line_variants
+
+  return dict(sorted(routes_out.items(), key=lambda kv: line_sort_key(kv[0])))
 
 
 def main():
@@ -75,6 +212,7 @@ def main():
           "trip_id": str,
           "trip_headsign": str,
           "shape_id": str,
+          "direction_id": str,
       },
   )
   stops = pd.read_csv(zf.open("stops.txt"), dtype={"stop_id": str})
@@ -100,6 +238,28 @@ def main():
   trips["line"] = trips["route_id"].map(route_map)
   trips["trip_headsign"] = trips["trip_headsign"].fillna("").apply(clean_text)
 
+  if "stop_sequence" in stop_times.columns:
+    stop_times["stop_sequence"] = pd.to_numeric(
+        stop_times["stop_sequence"], errors="coerce"
+    )
+
+  stop_name_map = {
+      str(row["stop_id"]).strip(): clean_text(row["stop_name"])
+      for _, row in stops.iterrows()
+  }
+
+  # -------------------------------------------------------------
+  # routes_emt.json (USA stop_times completo, sin recortar la última parada)
+  # Se guarda suelto fuera del .gz de salidas
+  # -------------------------------------------------------------
+  routes_emt = build_routes_emt(
+      trips=trips,
+      stop_times_full=stop_times,
+      stop_name_map=stop_name_map,
+  )
+  with open(f"{OUTPUT_DIR}/routes_emt.json", "w", encoding="utf-8") as f:
+    json.dump(routes_emt, f, ensure_ascii=False, separators=(",", ":"))
+
   # -------------------------------------------------------------
   # FILTRO CLAVE: Aislar únicamente las SALIDAS comerciales
   # -------------------------------------------------------------
@@ -109,15 +269,11 @@ def main():
 
   # Criterio A: Descartar la última parada de cada viaje (llegada a fin de línea)
   if "stop_sequence" in stop_times.columns:
-    stop_times["stop_sequence"] = pd.to_numeric(
-        stop_times["stop_sequence"], errors="coerce"
-    )
     max_seq_per_trip = stop_times.groupby("trip_id")["stop_sequence"].transform(
         "max"
     )
     is_departure = stop_times["stop_sequence"] < max_seq_per_trip
   else:
-    # Fallback defensivo si no existiera la columna
     is_departure = stop_times.groupby("trip_id").cumcount(ascending=False) > 0
 
   # Criterio B: Descartar paradas técnicas o de solo descenso (pickup_type == 1)
@@ -130,7 +286,6 @@ def main():
     )
     is_departure = is_departure & is_pickup_allowed
 
-  # DataFrame con únicamente paradas con subida de viajeros permitida
   departures_stop_times = stop_times[is_departure].copy()
 
   # 3. stops.json (líneas que realmente parten de cada parada)
@@ -147,7 +302,7 @@ def main():
 
   stops_list = []
   for _, row in stops.iterrows():
-    sid = str(row["stop_id"])
+    sid = str(row["stop_id"]).strip()
     stops_list.append({
         "id": sid,
         "name": clean_text(row["stop_name"]),
