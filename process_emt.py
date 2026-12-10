@@ -91,9 +91,10 @@ def build_routes_emt(
   has_dir = "direction_id" in trips.columns
   valid_trips = trips.dropna(subset=["line", "trip_id"]).copy()
   valid_trips["seq"] = valid_trips["trip_id"].map(trip_sequences)
-  valid_trips = valid_trips[valid_trips["seq"].map(lambda s: bool(s) and len(s) >= 2)]
+  valid_trips = valid_trips[
+      valid_trips["seq"].map(lambda s: bool(s) and len(s) >= 2)
+  ]
 
-  # Agrupa patrones idénticos por (línea, headsign) para contar frecuencia y quedarse con el recorrido principal
   routes_out = {}
   for line_raw, line_group in valid_trips.groupby("line"):
     line_str = str(line_raw).strip()
@@ -109,7 +110,9 @@ def build_routes_emt(
         headsign = end_name
 
       dir_val = parse_direction_id(row["direction_id"]) if has_dir else None
-      shape_id = "" if pd.isna(row.get("shape_id")) else str(row["shape_id"]).strip()
+      shape_id = (
+          "" if pd.isna(row.get("shape_id")) else str(row["shape_id"]).strip()
+      )
 
       bucket = candidates_by_headsign.setdefault(headsign, {})
       if seq not in bucket:
@@ -185,7 +188,11 @@ def main():
   current_hash = get_hash(raw_zip)
 
   # 1. Control de cambios por hash SHA256
-  if os.path.exists(HASH_FILE):
+  is_manual_run = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
+  if is_manual_run:
+    print("Ejecución manual (workflow_dispatch): omitiendo caché SHA256.")
+  elif os.path.exists(HASH_FILE):
     with open(HASH_FILE, "r", encoding="utf-8") as f:
       last_hash = f.read().strip()
     if current_hash == last_hash:
